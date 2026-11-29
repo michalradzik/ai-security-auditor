@@ -223,12 +223,14 @@ Webhook payload:
 {
   "repoFullName": "owner/repo",
   "prNumber": 42,
-  "baseSha": "abc123",
-  "headSha": "def456",
+  "baseSha": "abc1234",
+  "headSha": "def5678",
   "clientApiKey": "<client api key>",
   "changedFiles": ["src/main/java/com/example/UserController.java"]
 }
 ```
+
+The webhook rejects malformed input with `400 Bad Request`: `repoFullName` must look like `owner/repo` (no `..` or extra `/`), `prNumber` must be positive, and `baseSha`/`headSha` must be 7-40 hex characters. These values go into GitHub API URLs, so they are checked before any request is made.
 
 ## Configuration
 

@@ -39,8 +39,8 @@ class WebhookControllerTest {
             {
               "repoFullName": "owner/repo",
               "prNumber": 42,
-              "baseSha": "abc",
-              "headSha": "def",
+              "baseSha": "abc1234",
+              "headSha": "def5678",
               "clientApiKey": "test-api-key-12345",
               "changedFiles": ["src/main/java/Foo.java"]
             }
@@ -80,6 +80,16 @@ class WebhookControllerTest {
     }
 
     @Test
+    void rejectsPathTraversalInRepoName() throws Exception {
+        mockMvc.perform(post("/api/v1/webhook/audit")
+                        .header("X-Webhook-Secret", SECRET)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(VALID_PAYLOAD.replace("owner/repo", "owner/../../users")))
+                .andExpect(status().isBadRequest());
+        verify(orchestrator, never()).runAudit(anyString(), any(), any(), any(), anyList(), anyString());
+    }
+
+    @Test
     void acceptsValidRequestAndStartsAudit() throws Exception {
         mockMvc.perform(post("/api/v1/webhook/audit")
                         .header("X-Webhook-Secret", SECRET)
@@ -87,7 +97,7 @@ class WebhookControllerTest {
                         .content(VALID_PAYLOAD))
                 .andExpect(status().isAccepted());
 
-        verify(orchestrator).runAudit("owner/repo", 42, "abc", "def",
+        verify(orchestrator).runAudit("owner/repo", 42, "abc1234", "def5678",
                 List.of("src/main/java/Foo.java"), "test-api-key-12345");
     }
 }

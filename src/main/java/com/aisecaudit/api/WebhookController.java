@@ -58,6 +58,16 @@ public class WebhookController {
                     "message", "Required fields: repoFullName, prNumber, headSha, clientApiKey"));
         }
 
+        if (!WebhookInput.isValidRepoFullName(repoFullName)
+                || !WebhookInput.isValidPrNumber(prNumber)
+                || !WebhookInput.isValidSha(headSha)
+                || (baseSha != null && !WebhookInput.isValidSha(baseSha))) {
+            log.warn("Rejected webhook call: invalid repoFullName, prNumber or commit SHA");
+            return ResponseEntity.badRequest().body(Map.of(
+                    "error", "Bad Request",
+                    "message", "repoFullName must be owner/repo, prNumber positive, SHAs 7-40 hex characters"));
+        }
+
         log.info("Audit request accepted: PR #{} in {}", prNumber, repoFullName);
 
         // Runs asynchronously: 202 returns immediately, the report is posted as a PR comment
