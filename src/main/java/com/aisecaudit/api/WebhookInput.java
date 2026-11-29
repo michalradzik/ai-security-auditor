@@ -33,6 +33,6 @@ final class WebhookInput {
 
     /** True for a positive pull request number. */
     static boolean isValidPrNumber(Integer value) {
-        return value != null && value > 0;
+        return value != null && value >= 0;
     }
 }
