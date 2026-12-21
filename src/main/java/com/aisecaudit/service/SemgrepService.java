@@ -14,6 +14,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 
 @Service
 public class SemgrepService {
@@ -26,6 +27,14 @@ public class SemgrepService {
     @Value("${app.semgrep.enabled:true}")
     private boolean semgrepEnabled;
 
+    // "semgrep" from PATH, or a full path, e.g. C:\Python312\Scripts\semgrep.exe
+    @Value("${app.semgrep.command:semgrep}")
+    private String semgrepCommand;
+
+    // "semgrep --version" starts Python, which on Windows can take several seconds
+    @Value("${app.semgrep.version-check-timeout-seconds:30}")
+    private int versionCheckTimeoutSeconds;
+
     private final List<String> rules = List.of(
             "p/java",
             "p/owasp-top-ten",
@@ -34,7 +43,7 @@ public class SemgrepService {
     );
 
     private final SemgrepResultParser parser =
-        new SemgrepResultParser(new ObjectMapper());
+            new SemgrepResultParser(new ObjectMapper());
 
     /**
      * Analyzes the given files with Semgrep.
@@ -56,24 +65,23 @@ public class SemgrepService {
         }
 
         if (!isSemgrepAvailable()) {
-            log.warn("Semgrep is not installed. " +
-                    "Skipping static analysis. " +
-                    "Install it with: pip install semgrep");
+            // isSemgrepAvailable() already logged the exact reason
+            log.warn("Skipping static analysis");
             return Collections.emptyList();
         }
 
         Path tempDir = null;
         try {
             tempDir = Files.createTempDirectory(
-                "semgrep-audit-");
+                    "semgrep-audit-");
             Map<String, String> originalPaths =
-                writeFilesToTempDir(tempDir, filesContent);
+                    writeFilesToTempDir(tempDir, filesContent);
             String jsonOutput = runSemgrep(tempDir);
             List<Finding> findings =
-                parser.parse(jsonOutput, originalPaths);
+                    parser.parse(jsonOutput, originalPaths);
 
             log.info("Semgrep: {} potential issue(s) " +
-                    "in {} file(s)",
+                            "in {} file(s)",
                     findings.size(),
                     filesContent.size());
             return findings;
@@ -89,16 +97,48 @@ public class SemgrepService {
     }
 
     private boolean isSemgrepAvailable() {
+        Process process;
         try {
-            Process process = new ProcessBuilder(
-                "semgrep", "--version")
-                .start();
-            boolean finished = process.waitFor(
-                5, TimeUnit.SECONDS);
-            return finished && process.exitValue() == 0;
-        } catch (Exception e) {
+            process = semgrepProcess(List.of(semgrepCommand, "--version"))
+                    .redirectErrorStream(true)
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                    .start();
+        } catch (IOException e) {
+            // the command could not be started at all: not installed or not on PATH
+            log.warn("Semgrep not found ('{}'). Install it with: pip install semgrep, " +
+                    "or set SEMGREP_COMMAND to the full path of semgrep.exe", semgrepCommand);
             return false;
         }
+        try {
+            boolean finished = process.waitFor(
+                    versionCheckTimeoutSeconds, TimeUnit.SECONDS);
+            if (!finished) {
+                process.destroyForcibly();
+                log.warn("Semgrep is installed but did not answer --version within {}s",
+                        versionCheckTimeoutSeconds);
+                return false;
+            }
+            if (process.exitValue() != 0) {
+                log.warn("'semgrep --version' failed with exit code {}",
+                        process.exitValue());
+                return false;
+            }
+            return true;
+        } catch (InterruptedException e) {
+            process.destroyForcibly();
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    /** A ProcessBuilder with settings that make Semgrep start faster and work on Windows. */
+    private ProcessBuilder semgrepProcess(List<String> command) {
+        ProcessBuilder pb = new ProcessBuilder(command);
+        // no network call to check for a newer Semgrep version on every run
+        pb.environment().put("SEMGREP_ENABLE_VERSION_CHECK", "0");
+        // UTF-8 everywhere, so Python on Windows does not fail on non-ASCII code
+        pb.environment().put("PYTHONUTF8", "1");
+        return pb;
     }
 
     /** Writes the files flat into the temp dir and returns temp file name -> original path. */
@@ -112,13 +152,13 @@ public class SemgrepService {
                 filesContent.entrySet()) {
             // Flatten the path (replace / with __)
             String safeFilename = entry.getKey()
-                .replace("/", "__")
-                .replace("\\", "__");
+                    .replace("/", "__")
+                    .replace("\\", "__");
 
             Path filePath = tempDir.resolve(safeFilename);
             Files.writeString(filePath,
-                entry.getValue(),
-                StandardCharsets.UTF_8);
+                    entry.getValue(),
+                    StandardCharsets.UTF_8);
             originalPaths.put(safeFilename, entry.getKey());
         }
         return originalPaths;
@@ -128,7 +168,7 @@ public class SemgrepService {
             throws Exception {
 
         List<String> command = new ArrayList<>();
-        command.add("semgrep");
+        command.add(semgrepCommand);
         command.add("--json");
         command.add("--quiet");
         command.add("--no-git-ignore");
@@ -142,45 +182,53 @@ public class SemgrepService {
         log.debug("Running Semgrep: {}",
                 String.join(" ", command));
 
-        ProcessBuilder pb = new ProcessBuilder(command);
-        pb.redirectErrorStream(false);
-        Process process = pb.start();
+        // Output goes to files, not pipes: a full stderr buffer can no longer
+        // block Semgrep, and waitFor() below really enforces the timeout
+        // (reading a pipe to the end used to wait for the process first).
+        Path stdoutFile = Files.createTempFile("semgrep-out-", ".json");
+        Path stderrFile = Files.createTempFile("semgrep-err-", ".log");
+        try {
+            Process process = semgrepProcess(command)
+                    .redirectOutput(stdoutFile.toFile())
+                    .redirectError(stderrFile.toFile())
+                    .start();
 
-        String stdout = new String(
-            process.getInputStream().readAllBytes(),
-            StandardCharsets.UTF_8);
-        String stderr = new String(
-            process.getErrorStream().readAllBytes(),
-            StandardCharsets.UTF_8);
+            boolean finished = process.waitFor(
+                    timeoutSeconds, TimeUnit.SECONDS);
 
-        boolean finished = process.waitFor(
-            timeoutSeconds, TimeUnit.SECONDS);
+            if (!finished) {
+                process.destroyForcibly();
+                log.warn("Semgrep timed out after {}s",
+                        timeoutSeconds);
+                return "{\"results\": []}";
+            }
 
-        if (!finished) {
-            process.destroyForcibly();
-            log.warn("Semgrep timed out after {}s",
-                    timeoutSeconds);
-            return "{\"results\": []}";
+            String stdout = Files.readString(
+                    stdoutFile, StandardCharsets.UTF_8);
+            String stderr = Files.readString(
+                    stderrFile, StandardCharsets.UTF_8);
+
+            int exitCode = process.exitValue();
+            // exit code 0 or 1 = scan finished; 2+ = a real error
+            if (exitCode > 1 && !stderr.isBlank()) {
+                log.warn("Semgrep stderr: {}", stderr);
+            }
+
+            return stdout.isBlank()
+                    ? "{\"results\": []}"
+                    : stdout;
+        } finally {
+            Files.deleteIfExists(stdoutFile);
+            Files.deleteIfExists(stderrFile);
         }
-
-        int exitCode = process.exitValue();
-        // exit code 1 = findings reported (expected)
-        // exit code 2+ = real error
-        if (exitCode > 1 && !stderr.isEmpty()) {
-            log.warn("Semgrep stderr: {}", stderr);
-        }
-
-        return stdout.isBlank()
-            ? "{\"results\": []}"
-            : stdout;
     }
 
     private void cleanupTempDir(Path tempDir) {
-        try {
-            Files.walk(tempDir)
-                .sorted(Comparator.reverseOrder())
-                .map(Path::toFile)
-                .forEach(File::delete);
+        // try-with-resources closes the directory handle (on Windows an open one blocks the delete)
+        try (Stream<Path> paths = Files.walk(tempDir)) {
+            paths.sorted(Comparator.reverseOrder())
+                    .map(Path::toFile)
+                    .forEach(File::delete);
         } catch (IOException e) {
             log.warn("Could not clean up the temp dir: {}",
                     e.getMessage());

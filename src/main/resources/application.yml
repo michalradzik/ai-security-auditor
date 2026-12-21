@@ -35,7 +35,7 @@ app:
     # en or pl: language of the texts written by the AI and of the report labels
     language: ${REPORT_LANGUAGE:en}
   semgrep:
-    enabled: ${SEMGREP_ENABLED:false}
+    enabled: ${SEMGREP_ENABLED:true}
     timeout-seconds: 120
   audit:
     max-files-per-pr: 20
